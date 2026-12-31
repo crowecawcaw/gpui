@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Run ./script/test-x11-a11y from the repository root (GPUI #679, #203).
+# Requires uv, xvfb, xauth, openbox, dbus, at-spi2-core, gdbus, xdotool and xwininfo.
+set -euo pipefail
+
+cargo build --locked -p gpui --example a11y --features gpui_platform/x11
+export XDG_RUNTIME_DIR
+XDG_RUNTIME_DIR=$(mktemp -d)
+trap 'rm -rf "$XDG_RUNTIME_DIR"' EXIT
+unset WAYLAND_DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS
+export LIBGL_ALWAYS_SOFTWARE=1 GSETTINGS_BACKEND=memory LC_ALL=C
+
+xvfb-run -a -s '-screen 0 1400x1000x24' dbus-run-session -- \
+    uv run --no-project --with xa11y==0.17.2 python - "${CARGO_TARGET_DIR:-target}/debug/examples/a11y" <<'PY'
+import re
+import signal
+import subprocess
+import sys
+from contextlib import contextmanager
+
+import xa11y
+
+
+@contextmanager
+def running(*args, **kwargs):
+    with subprocess.Popen(args, **kwargs) as process:
+        try:
+            yield process
+        finally:
+            process.terminate()
+
+
+def window_position(window):
+    # Openbox reparents the client. Measure its actual origin on the root window.
+    info = subprocess.check_output(["xwininfo", "-id", window], text=True)
+    x, y = re.findall(r"Absolute upper-left [XY]:\s*(-?\d+)", info)
+    return int(x), int(y)
+
+
+def position(element):
+    bounds = element.bounds
+    if not bounds or bounds.width <= 0 or bounds.height <= 0:
+        raise AssertionError(f"Invalid Reset counter bounds: {bounds}")
+    return bounds.x, bounds.y
+
+
+def check_move(pid):
+    window = subprocess.check_output([
+        "xdotool", "search", "--sync", "--onlyvisible", "--name",
+        "^GPUI Accessibility Demo$",
+    ], text=True, timeout=20).strip()
+    app = xa11y.App.by_pid(pid, backend="native", timeout=10)
+    button = app.locator("button[name='Reset counter']")
+    before = position(button.wait_visible(timeout=10))
+    origin = window_position(window)
+
+    subprocess.run(["xdotool", "windowmove", "--sync", window, "300", "200"],
+                   check=True, timeout=5)
+    moved = window_position(window)
+    dx, dy = moved[0] - origin[0], moved[1] - origin[1]
+    if not dx or not dy:
+        raise AssertionError(f"Expected movement on both axes: {origin} -> {moved}")
+
+    expected = before[0] + dx, before[1] + dy
+    print(f"X11 {origin} -> {moved}, displacement {(dx, dy)}")
+    try:
+        button.wait_until(lambda el: el is not None and position(el) == expected, timeout=5)
+    except xa11y.TimeoutError as error:
+        actual = position(button.element())
+        raise AssertionError(
+            f"Reset counter moved from {before} to {actual}, expected {expected}"
+        ) from error
+    print(f"Reset counter {before} -> {expected}")
+
+
+subprocess.run([
+    "gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+    "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set",
+    "org.a11y.Status", "IsEnabled", "<true>",
+], check=True)
+with running("openbox", "--sm-disable", "--startup", "echo ready", stdout=subprocess.PIPE) as wm:
+    signal.alarm(10)
+    if b"ready\n" not in wm.stdout:
+        raise RuntimeError("Openbox failed to start")
+    signal.alarm(0)
+    with running(sys.argv[1]) as demo:
+        check_move(demo.pid)
+PY
