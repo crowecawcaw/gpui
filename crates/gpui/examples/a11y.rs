@@ -43,17 +43,24 @@ actions!(a11y_example, [Tab, TabPrev]);
 
 struct A11yDemo {
     focus_handle: FocusHandle,
+    tasks: gpui::Entity<Tasks>,
     count: i32,
     enabled: bool,
 }
 
 impl A11yDemo {
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.count = 0;
+        cx.notify();
+    }
+
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         Self {
             focus_handle,
-            count: 0,
+            tasks: cx.new(|_| Tasks),
+            count: 1, // Make the first Reset observable to assistive technology.
             enabled: false,
         }
     }
@@ -147,10 +154,14 @@ impl Render for A11yDemo {
                             .rounded_md()
                             .bg(rgb(0x585b70))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.count = 0;
-                                cx.notify();
-                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.reset(cx)))
+                            // Avoid the mouse fallback: a full refresh would bypass the cache.
+                            .on_a11y_action(AccessibleAction::Click, {
+                                let this = cx.entity().downgrade();
+                                move |_, _, cx| {
+                                    this.update(cx, Self::reset).ok();
+                                }
+                            })
                             .child(text!("Reset")),
                     ),
             )
@@ -194,35 +205,45 @@ impl Render for A11yDemo {
                     )
                     .child(text!("Enable feature")),
             )
-            // A short list
+            // Updating the counter should leave this cached list accessible (#200).
             .child(
-                div()
-                    .id("task-list")
-                    .role(Role::List)
-                    .aria_label("Tasks")
-                    .aria_size_of_set(3)
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(
-                        ["Write code", "Run tests", "Ship it"]
-                            .iter()
-                            .enumerate()
-                            .map(|(i, label)| {
-                                div()
-                                    .id(("task", i))
-                                    .role(Role::ListItem)
-                                    .aria_label(SharedString::from(*label))
-                                    .aria_position_in_set(i + 1)
-                                    .py_1()
-                                    .px_2()
-                                    // Note: even though this `text!` macro
-                                    // produces multiple elements, it doesn't
-                                    // need its own unique ID because the parent
-                                    // div has different IDs for each string.
-                                    .child(text!(format!("{}. {}", i + 1, label)))
-                            }),
-                    ),
+                self.tasks
+                    .clone()
+                    .cached(gpui::StyleRefinement::default().flex_1()),
+            )
+    }
+}
+
+struct Tasks;
+
+impl Render for Tasks {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("task-list")
+            .role(Role::List)
+            .aria_label("Tasks")
+            .aria_size_of_set(3)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(
+                ["Write code", "Run tests", "Ship it"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        div()
+                            .id(("task", i))
+                            .role(Role::ListItem)
+                            .aria_label(SharedString::from(*label))
+                            .aria_position_in_set(i + 1)
+                            .py_1()
+                            .px_2()
+                            // Note: even though this `text!` macro
+                            // produces multiple elements, it doesn't
+                            // need its own unique ID because the parent
+                            // div has different IDs for each string.
+                            .child(text!(format!("{}. {}", i + 1, label)))
+                    }),
             )
     }
 }
